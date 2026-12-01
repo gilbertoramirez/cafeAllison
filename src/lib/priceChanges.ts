@@ -17,6 +17,7 @@ export type PriceChange = {
   applied_at: string | null;
   note: string;
   created_at: string;
+  force_cost?: number;
   // del producto (solo al listar)
   current_price?: number | null;
   current_cost?: number | null;
@@ -95,6 +96,7 @@ async function seedDecember() {
 export async function applyDuePriceChanges(): Promise<number> {
   try {
     await seedDecember();
+    await seedPlanV2();
     const nowIso = new Date().toISOString();
     const due = await all<PriceChange>(
       "SELECT * FROM price_changes WHERE status = 'pendiente' AND effective_at <= ? ORDER BY effective_at, id",
@@ -117,7 +119,9 @@ export async function applyDuePriceChanges(): Promise<number> {
         await q("UPDATE price_changes SET old_price = ? WHERE id = ?", [p.price, c.id]);
         if (c.new_price != null) await q("UPDATE products SET price = ? WHERE id = ?", [c.new_price, c.product_id]);
         // El costo solo se llena si el producto no tenía (no pisa un costo real)
-        if (c.new_cost != null && Number(p.cost) === 0) await q("UPDATE products SET cost = ? WHERE id = ?", [c.new_cost, c.product_id]);
+        // El costo se reemplaza si viene de la tabla de la dueña (force_cost); si no, solo se llena cuando no tenía
+        if (c.new_cost != null && (Number(c.force_cost) === 1 || Number(p.cost) === 0))
+          await q("UPDATE products SET cost = ? WHERE id = ?", [c.new_cost, c.product_id]);
         applied++;
       });
     }
@@ -129,7 +133,9 @@ export async function applyDuePriceChanges(): Promise<number> {
 }
 
 export async function listPriceChanges(): Promise<PriceChange[]> {
-  await seedDecember().catch((e) => console.error("precios programados", e));
+  await seedDecember()
+    .then(seedPlanV2)
+    .catch((e) => console.error("precios programados", e));
   return all<PriceChange>(
     `SELECT c.*, p.price AS current_price, p.cost AS current_cost FROM price_changes c
      LEFT JOIN products p ON p.id = c.product_id
@@ -151,4 +157,155 @@ export async function schedulePriceChange(productId: number, newPrice: number, d
 
 export async function cancelPriceChange(id: number) {
   await run("UPDATE price_changes SET status = 'cancelado' WHERE id = ? AND status = 'pendiente'", [id]);
+}
+
+// ---------- Estrategia de precios de la dueña (dic 2026 / ene 2027) ----------
+
+/** Compara nombres sin acentos, mayúsculas, signos ni palabras de relleno ("de", "tipo"…). */
+function norm(s: string): string {
+  return s
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .replace(/brownie/g, "browny")
+    .replace(/[^a-z0-9 ]+/g, " ")
+    .split(/\s+/)
+    .filter((w) => w && !["de", "del", "tipo", "la", "el", "y"].includes(w))
+    .join(" ");
+}
+const ozOf = (size: string) => size.match(/(\d+)\s*oz/i)?.[1] ?? null;
+
+/**
+ * [producto, onzas (null = todos los tamaños), costo, precio diciembre, precio enero] en pesos.
+ * Tomado de la tabla "costo / precio / diciembre / enero" que mandó la dueña.
+ */
+const PLAN_V2: [string, number | null, number | null, number | null, number | null][] = [
+  // Bebidas calientes
+  ["Espresso", null, 10, 29, 34],
+  ["Americano", null, 15, 38, 42],
+  ["Capuchino Clásico", 8, 18, 49, 54],
+  ["Capuchino Clásico", 12, 22, 54, 59],
+  ["Capuchino Clásico", 16, 25, 59, 64],
+  ["Capuchino Sabor", 8, 23, 54, 59],
+  ["Capuchino Sabor", 12, 26, 59, 64],
+  ["Capuchino Sabor", 16, 27, 64, 69],
+  ["Latte Clásico", 8, 19, 49, 54],
+  ["Latte Clásico", 12, 22, 54, 59],
+  ["Latte Clásico", 16, 25, 59, 64],
+  ["Latte Sabor", 8, 21, 54, 59],
+  ["Latte Sabor", 12, 24, 59, 64],
+  ["Latte Sabor", 16, 28, 64, 69],
+  ["Capuchino Moka", 8, 21, 54, 59],
+  ["Capuchino Moka", 12, 26, 59, 64],
+  ["Capuchino Moka", 16, 30, 64, 69],
+  // Calientes sin café
+  ["Chocolate", 8, 13, 44, 49],
+  ["Chocolate", 12, 18, 49, 54],
+  ["Chocolate", 16, 22, 54, 59],
+  ["Chai", 8, 19, 54, 59],
+  ["Chai", 12, 26, 59, 64],
+  ["Chai", 16, 34, 64, 69],
+  ["Tisana", 12, 21, 49, 54],
+  ["Tisana", 16, 27, 59, 64],
+  // Bebidas frías
+  ["Iced Capuchino Clásico", 16, 23, 59, 64],
+  ["Iced Capuchino Sabor", 16, 29, 64, 69],
+  ["Iced Latte Clásico", 16, 22, 59, 64],
+  ["Iced Latte Sabor", 16, 24, 64, 69],
+  ["Frappé Clásico", 16, 31, 64, 69],
+  ["Frappé Sabor", 16, 37, 69, 74],
+  ["Tisana Frutal", 16, 28, 59, 64],
+  ["Soda Italiana", 16, 13, 64, 69],
+  // Frappés especiales
+  ["Frappé Gansito", null, 52, 89, 95],
+  ["Frappé Tipo Magnum", null, 52, 89, 95],
+  ["Frappé Mordisco", null, 52, 89, 95],
+  ["Frappé Pingüino", null, 52, 89, 95],
+  ["Frappé Oreo", null, 52, 89, 95],
+  // Malteadas
+  ["Malteada Oreo", null, 22, 64, 69],
+  ["Malteada Fresa", null, 22, 64, 69],
+  ["Malteada Chocolate", null, 22, 64, 69],
+  ["Malteada Vainilla", null, 22, 64, 69],
+  // Snacks
+  ["Baguette Pechuga de Pollo", null, 62, 89, 95],
+  ["Baguette Jamón de Pavo", null, 48, 68, 75],
+  ["Sándwich Pechuga de Pollo", null, 36, 74, 85],
+  ["Sándwich Jamón de Pavo", null, 27, 42, 54],
+  ["Pan Pizza", null, 25, 42, 45],
+  // Snacks especiales
+  ["Boneless", null, 57, 119, 125],
+  ["Palomitas de pollo", null, 38, 109, 115],
+  // Postres
+  ["Rol individual", null, 20, 39, 44],
+  ["Mega Rol", null, 28, 54, 59],
+  ["Volován", null, 13, 21, 25],
+  ["Galleta Estilo NY Red Velvet", null, 37, 49, 54],
+  ["Galleta Estilo NY Chispas de Chocolate", null, 37, 55, 59],
+  ["Galleta Estilo NY Pistache", null, 47, 59, 65],
+  ["Galleta Estilo NY M&M's", null, 47, 59, 65],
+  ["Galleta bolillito", null, 1.24, 8, 8],
+  ["Galleta Avena Grande", null, 2.6, 10, 10],
+  ["Galleta Avena", null, 3, 7, 7],
+  ["Galleta Casera", null, 20, 27, 30],
+  ["Galleta Navideña", null, 7, 12, 12],
+  ["Barra Power Max", null, 19, 32, 32],
+  ["Barra Brownie", null, 8, 19, 19],
+  ["Barra Brownie zero", null, 8, 19, 19],
+  ["Brownie", null, 30, 49, 55],
+  ["Affogato", null, null, 49, 59],
+  // Combos
+  ["Pan pizza + Coca 355ml", null, 48, 69, 74],
+  ["Pan pizza + Tisana", null, 58, 79, 85],
+  ["Pan pizza + Soda Italiana", null, 43, 89, 95],
+  ["Sándwich + Coca 355ml", null, 50, 69, 75],
+  ["Sándwich + Tisana", null, 60, 79, 86],
+  ["Sándwich + Soda Italiana", null, 45, 89, 94],
+  ["Rol Individual + Café 16oz", null, 49, 89, 94],
+  ["Mega Rol + 2 cafés 16oz", null, 86, 155, 159],
+  // Refrescos ("Coca cola" en la tabla)
+  ["Coca Cola Original", null, 18, 29, 34],
+  ["Coca Cola Zero", null, null, 29, 34],
+];
+
+/** Carga una sola vez el plan de la dueña: diciembre ya, enero el 1/1/2027. Reemplaza la lista anterior. */
+async function seedPlanV2() {
+  const done = await get<{ value: string }>("SELECT value FROM settings WHERE key = 'price_plan_v2'");
+  if (done) return;
+  await transaction(async (q) => {
+    const [claimed] = await q<{ key: string }>(
+      "INSERT INTO settings (key, value) VALUES ('price_plan_v2', '1') ON CONFLICT (key) DO NOTHING RETURNING key",
+    );
+    if (!claimed) return;
+    // La propuesta anterior de diciembre queda sustituida
+    await q("UPDATE price_changes SET status = 'cancelado' WHERE status IN ('pendiente', 'no_encontrado')");
+    const products = await q<{ id: number; name: string; size: string; active: number }>("SELECT id, name, size, active FROM products");
+    const nowIso = new Date(Date.now() - 1000).toISOString();
+    const january = startOfLocalDay("2027-01-01");
+    const cents = (v: number | null) => (v == null ? null : Math.round(v * 100));
+    for (const [name, oz, cost, dec, jan] of PLAN_V2) {
+      const key = norm(name);
+      const matches = products.filter((p) => norm(p.name) === key && (oz == null || ozOf(p.size) === String(oz)));
+      const label = oz ? `${name} ${oz}oz` : name;
+      if (!matches.length) {
+        await q(
+          "INSERT INTO price_changes (product_id, label, new_price, new_cost, force_cost, effective_at, status, note, created_at) VALUES (NULL,?,?,?,1,?,'no_encontrado',?,?)",
+          [label, cents(dec), cents(cost), nowIso, "Estrategia dic 2026 (tabla de la dueña)", nowIso],
+        );
+        continue;
+      }
+      for (const p of matches) {
+        const pLabel = p.size ? `${p.name} (${p.size})` : p.name;
+        await q(
+          "INSERT INTO price_changes (product_id, label, new_price, new_cost, force_cost, effective_at, status, note, created_at) VALUES (?,?,?,?,1,?,'pendiente',?,?)",
+          [p.id, pLabel, cents(dec), cents(cost), nowIso, "Estrategia dic 2026 (tabla de la dueña)", nowIso],
+        );
+        if (jan != null && jan !== dec)
+          await q(
+            "INSERT INTO price_changes (product_id, label, new_price, effective_at, status, note, created_at) VALUES (?,?,?,?,'pendiente',?,?)",
+            [p.id, pLabel, cents(jan), january, "Estrategia ene 2027 (tabla de la dueña)", nowIso],
+          );
+      }
+    }
+  });
 }
