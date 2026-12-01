@@ -97,6 +97,7 @@ export async function applyDuePriceChanges(): Promise<number> {
   try {
     await seedDecember();
     await seedPlanV2();
+    await seedPlanV3();
     const nowIso = new Date().toISOString();
     const due = await all<PriceChange>(
       "SELECT * FROM price_changes WHERE status = 'pendiente' AND effective_at <= ? ORDER BY effective_at, id",
@@ -135,6 +136,7 @@ export async function applyDuePriceChanges(): Promise<number> {
 export async function listPriceChanges(): Promise<PriceChange[]> {
   await seedDecember()
     .then(seedPlanV2)
+    .then(seedPlanV3)
     .catch((e) => console.error("precios programados", e));
   return all<PriceChange>(
     `SELECT c.*, p.price AS current_price, p.cost AS current_cost FROM price_changes c
@@ -268,29 +270,32 @@ const PLAN_V2: [string, number | null, number | null, number | null, number | nu
   ["Coca Cola Zero", null, null, 29, 34],
 ];
 
-/** Carga una sola vez el plan de la dueña: diciembre ya, enero el 1/1/2027. Reemplaza la lista anterior. */
-async function seedPlanV2() {
-  const done = await get<{ value: string }>("SELECT value FROM settings WHERE key = 'price_plan_v2'");
+/**
+ * Carga una sola vez un plan de la dueña (marca en settings): precios de diciembre ya y,
+ * si trae, los de enero el 1/1/2027. Cancela todo lo pendiente anterior (lo sustituye).
+ */
+async function seedOwnerPlan(marker: string, plan: typeof PLAN_V2, note: string) {
+  const done = await get<{ value: string }>("SELECT value FROM settings WHERE key = ?", [marker]);
   if (done) return;
   await transaction(async (q) => {
     const [claimed] = await q<{ key: string }>(
-      "INSERT INTO settings (key, value) VALUES ('price_plan_v2', '1') ON CONFLICT (key) DO NOTHING RETURNING key",
+      "INSERT INTO settings (key, value) VALUES (?, '1') ON CONFLICT (key) DO NOTHING RETURNING key",
+      [marker],
     );
     if (!claimed) return;
-    // La propuesta anterior de diciembre queda sustituida
     await q("UPDATE price_changes SET status = 'cancelado' WHERE status IN ('pendiente', 'no_encontrado')");
     const products = await q<{ id: number; name: string; size: string; active: number }>("SELECT id, name, size, active FROM products");
     const nowIso = new Date(Date.now() - 1000).toISOString();
     const january = startOfLocalDay("2027-01-01");
     const cents = (v: number | null) => (v == null ? null : Math.round(v * 100));
-    for (const [name, oz, cost, dec, jan] of PLAN_V2) {
+    for (const [name, oz, cost, dec, jan] of plan) {
       const key = norm(name);
       const matches = products.filter((p) => norm(p.name) === key && (oz == null || ozOf(p.size) === String(oz)));
       const label = oz ? `${name} ${oz}oz` : name;
       if (!matches.length) {
         await q(
           "INSERT INTO price_changes (product_id, label, new_price, new_cost, force_cost, effective_at, status, note, created_at) VALUES (NULL,?,?,?,1,?,'no_encontrado',?,?)",
-          [label, cents(dec), cents(cost), nowIso, "Estrategia dic 2026 (tabla de la dueña)", nowIso],
+          [label, cents(dec), cents(cost), nowIso, note, nowIso],
         );
         continue;
       }
@@ -298,14 +303,100 @@ async function seedPlanV2() {
         const pLabel = p.size ? `${p.name} (${p.size})` : p.name;
         await q(
           "INSERT INTO price_changes (product_id, label, new_price, new_cost, force_cost, effective_at, status, note, created_at) VALUES (?,?,?,?,1,?,'pendiente',?,?)",
-          [p.id, pLabel, cents(dec), cents(cost), nowIso, "Estrategia dic 2026 (tabla de la dueña)", nowIso],
+          [p.id, pLabel, cents(dec), cents(cost), nowIso, note, nowIso],
         );
         if (jan != null && jan !== dec)
           await q(
             "INSERT INTO price_changes (product_id, label, new_price, effective_at, status, note, created_at) VALUES (?,?,?,?,'pendiente',?,?)",
-            [p.id, pLabel, cents(jan), january, "Estrategia ene 2027 (tabla de la dueña)", nowIso],
+            [p.id, pLabel, cents(jan), january, note.replace("dic 2026", "ene 2027"), nowIso],
           );
       }
     }
   });
 }
+
+/** Primera tabla de la dueña (dic + ene). Ya sustituida por la v3. */
+const seedPlanV2 = () => seedOwnerPlan("price_plan_v2", PLAN_V2, "Estrategia dic 2026 (tabla de la dueña)");
+
+/** Segunda tabla de la dueña (1/12/2026): solo diciembre, precios más suaves; cancela lo de enero. */
+const seedPlanV3 = () => seedOwnerPlan("price_plan_v3", PLAN_V3, "Precios dic 2026 v2 (tabla de la dueña)");
+
+/** [producto, onzas (null = todos), costo, precio diciembre, enero (null = sin cambio)] en pesos. */
+const PLAN_V3: typeof PLAN_V2 = [
+  ["Espresso", null, 10, 29, null],
+  ["Americano", null, 15, 38, null],
+  ["Capuchino Clásico", 8, 18, 45, null],
+  ["Capuchino Clásico", 12, 22, 49, null],
+  ["Capuchino Clásico", 16, 25, 55, null],
+  ["Capuchino Sabor", 8, 23, 49, null],
+  ["Capuchino Sabor", 12, 26, 55, null],
+  ["Capuchino Sabor", 16, 27, 59, null],
+  ["Latte Clásico", 8, 19, 45, null],
+  ["Latte Clásico", 12, 22, 49, null],
+  ["Latte Clásico", 16, 25, 55, null],
+  ["Latte Sabor", 8, 21, 49, null],
+  ["Latte Sabor", 12, 24, 55, null],
+  ["Latte Sabor", 16, 28, 59, null],
+  ["Capuchino Moka", 8, 21, 49, null],
+  ["Capuchino Moka", 12, 26, 54, null],
+  ["Capuchino Moka", 16, 30, 59, null],
+  ["Chocolate", 8, 13, 40, null],
+  ["Chocolate", 12, 18, 45, null],
+  ["Chocolate", 16, 22, 49, null],
+  ["Chai", 8, 19, 49, null],
+  ["Chai", 12, 26, 55, null],
+  ["Chai", 16, 34, 59, null],
+  ["Tisana", 12, 21, 50, null],
+  ["Tisana", 16, 27, 59, null],
+  ["Iced Capuchino Clásico", 16, 23, 59, null],
+  ["Iced Capuchino Sabor", 16, 29, 64, null],
+  ["Iced Latte Clásico", 16, 22, 55, null],
+  ["Iced Latte Sabor", 16, 24, 59, null],
+  ["Frappé Clásico", 16, 31, 59, null],
+  ["Frappé Sabor", 16, 37, 65, null],
+  ["Tisana Frutal", 16, 28, 55, null],
+  ["Soda Italiana", 16, 13, 59, null],
+  ["Frappé Gansito", null, 52, 89, null],
+  ["Frappé Tipo Magnum", null, 52, 89, null],
+  ["Frappé Mordisco", null, 52, 89, null],
+  ["Frappé Pingüino", null, 52, 89, null],
+  ["Frappé Oreo", null, 52, 89, null],
+  ["Malteada Oreo", null, 22, 59, null],
+  ["Malteada Fresa", null, 22, 59, null],
+  ["Malteada Chocolate", null, 22, 59, null],
+  ["Malteada Vainilla", null, 22, 59, null],
+  ["Baguette Pechuga de Pollo", null, 62, 89, null],
+  ["Baguette Jamón de Pavo", null, 48, 69, null],
+  ["Sándwich Pechuga de Pollo", null, 36, 74, null],
+  ["Sándwich Jamón de Pavo", null, 27, 45, null],
+  ["Pan Pizza", null, 25, 42, null],
+  ["Boneless", null, 57, 119, null],
+  ["Palomitas de pollo", null, 38, 109, null],
+  ["Rol individual", null, 20, 35, null],
+  ["Mega Rol", null, 28, 54, null],
+  ["Volován", null, 13, 21, null],
+  ["Galleta Estilo NY Red Velvet", null, 37, 49, null],
+  ["Galleta Estilo NY Chispas de Chocolate", null, 37, 55, null],
+  ["Galleta Estilo NY Pistache", null, 47, 59, null],
+  ["Galleta Estilo NY M&M's", null, 47, 59, null],
+  ["Galleta bolillito", null, 1.24, 8, null],
+  ["Galleta Avena Grande", null, 2.6, 10, null],
+  ["Galleta Avena", null, 3, 7, null],
+  ["Galleta Casera", null, 20, 27, null],
+  ["Galleta Navideña", null, 7, 12, null],
+  ["Barra Power Max", null, 19, 32, null],
+  ["Barra Brownie", null, 8, 19, null],
+  ["Barra Brownie zero", null, 8, 19, null],
+  ["Brownie", null, 30, 49, null],
+  ["Affogato", null, null, 49, null],
+  ["Pan pizza + Coca 355ml", null, 48, 69, null],
+  ["Pan pizza + Tisana", null, 58, 79, null],
+  ["Pan pizza + Soda Italiana", null, 43, 89, null],
+  ["Sándwich + Coca 355ml", null, 50, 65, null],
+  ["Sándwich + Tisana", null, 60, 79, null],
+  ["Sándwich + Soda Italiana", null, 45, 89, null],
+  ["Rol Individual + Café 16oz", null, 49, 85, null],
+  ["Mega Rol + 2 cafés 16oz", null, 86, 148, null],
+  ["Coca Cola Original", null, 18, 29, null],
+  ["Coca Cola Zero", null, null, 29, null],
+];
