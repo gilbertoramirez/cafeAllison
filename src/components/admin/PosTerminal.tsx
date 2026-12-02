@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { posSale } from "@/app/admin/actions";
+import { useRouter } from "next/navigation";
 import { money } from "@/lib/format";
 import { fuzzyFilter } from "@/lib/fuzzy";
 import SaleClosedDialog, { type SaleResult } from "./SaleClosedDialog";
@@ -41,6 +42,7 @@ const isEmpty = (t: OpenTab) => Object.keys(t.ticket).length === 0 && !t.custome
 const tabLabel = (t: OpenTab) => t.customer.trim() || `Pedido ${t.n}`;
 
 export default function PosTerminal({ products }: { products: P[] }) {
+  const router = useRouter();
   // Pedidos abiertos en pestañas: cada uno conserva sus productos y datos
   const [tabs, setTabs] = useState<OpenTab[]>(() => [newTab(1)]);
   const [activeId, setActiveId] = useState(tabs[0].id);
@@ -185,6 +187,7 @@ export default function PosTerminal({ products }: { products: P[] }) {
         customerName: customer,
         phone: loyaltyPhone,
         useReward: useReward && freeIdx >= 0,
+        shownPrices: Object.fromEntries(lines.map((l) => [l.p.id, l.p.price])),
       });
       if (res.ok) {
         setMsg(null);
@@ -211,6 +214,7 @@ export default function PosTerminal({ products }: { products: P[] }) {
         setSheet(false);
       } else {
         setMsg({ ok: false, text: res.error });
+        if (res.pricesChanged) router.refresh(); // trae los precios nuevos sin perder el ticket
       }
     });
   }

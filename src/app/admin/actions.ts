@@ -1,7 +1,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { cancelPriceChange, schedulePriceChange } from "@/lib/priceChanges";
+import { applyDuePriceChanges, cancelPriceChange, schedulePriceChange } from "@/lib/priceChanges";
 import { redirect } from "next/navigation";
 import {
   checkPassword,
@@ -10,7 +10,7 @@ import {
   requireAdmin,
   startSession,
 } from "@/lib/auth";
-import { get, run, transaction } from "@/lib/db";
+import { all, get, run, transaction } from "@/lib/db";
 import { addDays, addMonths, localDate, toCents } from "@/lib/format";
 import {
   createOrder,
@@ -82,6 +82,8 @@ export async function posSale(input: {
   phone?: string;
   /** canjear la bebida gratis del teléfono (en caja la verifica quien atiende) */
   useReward?: boolean;
+  /** precio (centavos) que la caja mostraba de cada producto */
+  shownPrices?: Record<number, number>;
 }): Promise<
   | {
       ok: true;
@@ -90,9 +92,22 @@ export async function posSale(input: {
       change: number;
       ticket: TicketData | null;
     }
-  | { ok: false; error: string }
+  | { ok: false; error: string; pricesChanged?: boolean }
 > {
   await requireAdmin();
+  // Si la caja estaba abierta desde antes de un cambio de precios, no se cobra con el precio viejo en pantalla
+  await applyDuePriceChanges();
+  if (input.shownPrices) {
+    const ids = input.items.map((i) => Number(i.productId)).filter(Number.isInteger);
+    const current = ids.length ? await all<{ id: number; price: number }>(`SELECT id, price FROM products WHERE id IN (${ids.map(() => "?").join(",")})`, ids) : [];
+    const changed = current.some((p) => input.shownPrices![p.id] != null && Number(input.shownPrices![p.id]) !== Number(p.price));
+    if (changed)
+      return {
+        ok: false,
+        pricesChanged: true,
+        error: "Los precios se actualizaron. La caja ya muestra los nuevos: revisa el total y vuelve a cobrar.",
+      };
+  }
   const pm: PaymentMethod = ["efectivo", "tarjeta", "transferencia"].includes(
     input.paymentMethod,
   )
@@ -236,6 +251,14 @@ export async function saveProduct(formData: FormData) {
   }
   done();
   redirect("/admin/productos");
+}
+
+/** Aplica en este momento los cambios de precio cuya fecha ya llegó. */
+export async function applyPricesNow() {
+  await requireAdmin();
+  const n = await applyDuePriceChanges();
+  done();
+  redirect(`/admin/productos?aplicados=${n}`);
 }
 
 export async function cancelScheduledPrice(id: number) {

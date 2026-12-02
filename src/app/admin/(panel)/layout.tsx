@@ -1,3 +1,4 @@
+import { applyDuePriceChanges } from "@/lib/priceChanges";
 import { requireAdmin } from "@/lib/auth";
 import { get, isEphemeralDb } from "@/lib/db";
 import { getSettings } from "@/lib/settings";
@@ -8,6 +9,7 @@ import LiveUpdates from "@/components/LiveUpdates";
 export const dynamic = "force-dynamic";
 
 export default async function PanelLayout({ children }: { children: React.ReactNode }) {
+  await applyDuePriceChanges(); // precios programados que ya tocan
   await requireAdmin();
   const [settings, active] = await Promise.all([
     getSettings(),

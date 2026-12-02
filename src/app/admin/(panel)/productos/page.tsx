@@ -3,20 +3,20 @@ import { Field, PageTitle } from "@/components/admin/ui";
 import { all, get } from "@/lib/db";
 import { centsToInput, dateTime, money } from "@/lib/format";
 import { daysLabel, parseDays, productLabel, WEEKDAYS, type Product } from "@/lib/types";
-import { cancelScheduledPrice, saveProduct, toggleProduct } from "../../actions";
-import { applyDuePriceChanges, listPriceChanges } from "@/lib/priceChanges";
+import { applyPricesNow, cancelScheduledPrice, saveProduct, toggleProduct } from "../../actions";
+import { applyDuePriceChanges, listPriceChanges, priceChangeError } from "@/lib/priceChanges";
 import ProductPhotoInput, { CategoryPhotoInput } from "@/components/admin/ProductPhotoInput";
 import { iconFor } from "@/lib/categoryIcons";
 import { blobEnabled, categoryImages } from "@/lib/images";
 
-export default async function ProductsPage({ searchParams }: { searchParams: Promise<{ id?: string; nuevo?: string }> }) {
+export default async function ProductsPage({ searchParams }: { searchParams: Promise<{ id?: string; nuevo?: string; aplicados?: string }> }) {
   const sp = await searchParams;
   await applyDuePriceChanges();
   const products = await all<Product>("SELECT * FROM products ORDER BY (SELECT MIN(p2.sort) FROM products p2 WHERE p2.category = products.category), category, sort, name");
   const editing = sp.id ? await get<Product>("SELECT * FROM products WHERE id = ?", [Number(sp.id)]) : undefined;
   const showForm = Boolean(editing || sp.nuevo);
   const categories = [...new Set(products.map((p) => p.category))];
-  const [catImages, changes] = await Promise.all([categoryImages(), listPriceChanges()]);
+  const [catImages, changes, priceError] = await Promise.all([categoryImages(), listPriceChanges(), priceChangeError()]);
   const pending = changes.filter((c) => c.status === "pendiente");
   const STATUS: Record<string, string> = { pendiente: "⏰ Pendiente", aplicado: "✓ Aplicado", cancelado: "Cancelado", no_encontrado: "⚠️ No se encontró" };
   const editingPending = editing ? pending.find((c) => c.product_id === editing.id) : undefined;
@@ -29,10 +29,21 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
       <PageTitle actions={<Link href="?nuevo=1" className="btn-primary">+ Agregar producto</Link>}>Menú</PageTitle>
 
       {changes.length > 0 && (
-        <details className="card" open={pending.length > 0}>
+        <details className="card" open={pending.length > 0 || Boolean(sp.aplicados) || Boolean(priceError)}>
           <summary className="cursor-pointer font-semibold">
             ⏰ Cambios de precio programados {pending.length > 0 && `(${pending.length} pendientes)`}
           </summary>
+          {priceError && (
+            <p className="mt-2 rounded-lg bg-red-50 p-2 text-sm text-red-700">
+              ⚠️ No se pudieron aplicar los cambios: <code className="text-xs">{priceError}</code>
+            </p>
+          )}
+          {sp.aplicados && (
+            <p className="mt-2 rounded-lg bg-green-50 p-2 text-sm text-green-800">✓ Se aplicaron {sp.aplicados} cambios pendientes.</p>
+          )}
+          <form action={applyPricesNow} className="mt-2">
+            <button className="btn-secondary text-sm">Aplicar ahora los cambios cuya fecha ya llegó</button>
+          </form>
           <p className="mt-2 text-sm text-cafe-600">
             Se aplican solos en la fecha indicada (00:00, hora de México). Puedes cancelar los pendientes. Para programar otro, edita
             el producto y llena “Precio nuevo programado”. El costo solo se llena si el producto no tenía.

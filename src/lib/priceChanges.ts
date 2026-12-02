@@ -126,11 +126,23 @@ export async function applyDuePriceChanges(): Promise<number> {
         applied++;
       });
     }
+    await run("DELETE FROM settings WHERE key = 'price_changes_error'").catch(() => {});
     return applied;
   } catch (e) {
     console.error("precios programados", e);
+    const msg = `${new Date().toISOString()} · ${e instanceof Error ? e.message : String(e)}`.slice(0, 500);
+    await run(
+      "INSERT INTO settings (key, value) VALUES ('price_changes_error', ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+      [msg],
+    ).catch(() => {});
     return 0;
   }
+}
+
+/** Último error al aplicar cambios de precio (para avisar en Menú), o null. */
+export async function priceChangeError(): Promise<string | null> {
+  const row = await get<{ value: string }>("SELECT value FROM settings WHERE key = 'price_changes_error'").catch(() => undefined);
+  return row?.value ?? null;
 }
 
 export async function listPriceChanges(): Promise<PriceChange[]> {
